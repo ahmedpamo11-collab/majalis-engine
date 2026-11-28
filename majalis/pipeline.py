@@ -82,6 +82,28 @@ def fingerprint(path):
     return h.hexdigest()[:16]
 
 
+def _hint_folders():
+    """لو الفيديو مش في المكان المظبوط: نوري أحمد الفولدرات اللي شبهه عشان نعرف الفرق."""
+    base = os.path.dirname(ROOT)
+    try:
+        names = os.listdir(base)
+    except OSError:
+        say('   ⚠️ الدرايف مش متوصّل (%s مش موجود).' % base)
+        return
+    like = [n for n in names if 'مجالس' in n or 'inbox' in n.lower() or 'majalis' in n.lower()]
+    if like:
+        say('   الفولدرات اللي شبهه في الدرايف: ' + ' | '.join('«%s»' % n for n in like))
+    for n in like:
+        full = os.path.join(base, n)
+        if os.path.isdir(full) and full != ROOT:
+            say('   ⚠️ فيه فولدر اسمه «%s» مختلف عن «%s» (ممكن مسافة أو حرف زيادة).' % (n, os.path.basename(ROOT)))
+    vids = []
+    for dirpath, _, files in os.walk(ROOT):
+        vids += [os.path.relpath(os.path.join(dirpath, f), ROOT) for f in files if f.lower().endswith(VIDEO_EXT)]
+    if vids:
+        say('   فيديوهات لقيتها جوه «%s» بس مش في 00_inbox: %s' % (os.path.basename(ROOT), ' | '.join(vids[:10])))
+
+
 def receive():
     found = []
     for dirpath, _, files in os.walk(p(INBOX)):
@@ -89,7 +111,8 @@ def receive():
             if f.lower().endswith(VIDEO_EXT) and not f.startswith('.'):
                 found.append(os.path.join(dirpath, f))
     if not found:
-        say('«00_inbox» فاضي.')
+        say('«00_inbox» فاضي. (المكان اللي بدوّر فيه: %s)' % p(INBOX))
+        _hint_folders()
     got = []
     for src in found:
         f = os.path.basename(src)

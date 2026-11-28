@@ -202,6 +202,12 @@ def show(lid=None):
                 break
     if not lid:
         print('مفيش درس محتاج مراجعة دلوقتي.')
+        rows = pipeline.all_lessons()
+        if not rows:
+            print('ومفيش دروس خالص في 01_lessons، يعني الفيديو ما اتاستلمش. بص على رسايل الخطوة 2.')
+        for x in rows:
+            c = pipeline.read_json(pipeline.p(pipeline.LESSONS, x, 'lesson.json'), {})
+            print('  %s: %s %s' % (x, c.get('status'), ('— ' + c['problem']) if c.get('problem') else ''))
         return
     ldir = pipeline.p(pipeline.LESSONS, lid)
     data = pipeline.read_json(os.path.join(ldir, 'segments.json'))
