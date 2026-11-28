@@ -1,0 +1,55 @@
+"""التفريغ: صوت ← كلمات، وكل كلمة بوقتها.
+
+المحرك A (مجاني): faster-whisper large-v3 على كارت Colab.
+إعدادات ضد «التأليف» (الهلوسة): كاشف الكلام VAD بيشيل السكوت، ومن غير اعتماد على الجملة اللي قبلها.
+"""
+import json
+import os
+import time
+
+ENGINE_A = 'faster-whisper:large-v3'
+
+
+def has_gpu():
+    try:
+        import ctranslate2
+        return ctranslate2.get_cuda_device_count() > 0
+    except Exception:
+        return False
+
+
+def transcribe(wav, out_json, log=print, model_name='large-v3'):
+    from faster_whisper import WhisperModel
+    gpu = has_gpu()
+    if not gpu:
+        log('⚠️ مفيش كارت شاشة (GPU) في الجلسة دي، فالتفريغ هيبقى بطيء جداً.')
+        log('   الأحسن: Runtime ← Change runtime type ← T4 GPU، وبعدين شغّل تاني.')
+    model = WhisperModel(model_name, device='cuda' if gpu else 'cpu',
+                         compute_type='float16' if gpu else 'int8')
+    t0 = time.time()
+    segs, info = model.transcribe(
+        wav, language='ar', task='transcribe',
+        beam_size=5, word_timestamps=True,
+        vad_filter=True, vad_parameters={'min_silence_duration_ms': 500},
+        condition_on_previous_text=False,
+        no_speech_threshold=0.6, compression_ratio_threshold=2.4,
+        temperature=[0.0, 0.2, 0.4],
+    )
+    words, lines = [], []
+    last_print = 0
+    for s in segs:
+        lines.append({'s': round(s.start, 2), 'e': round(s.end, 2), 'text': s.text.strip()})
+        for w in (s.words or []):
+            t = w.word.strip()
+            if t:
+                words.append({'w': t, 's': round(w.start, 2), 'e': round(w.end, 2), 'p': round(w.probability, 3)})
+        if s.end - last_print > 300:
+            last_print = s.end
+            log('   … %d دقيقة من %d' % (s.end // 60, info.duration // 60))
+    res = {'engine': ENGINE_A, 'model': model_name, 'gpu': gpu, 'duration': info.duration,
+           'seconds': round(time.time() - t0, 1), 'words': words, 'lines': lines}
+    tmp = out_json + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(res, f, ensure_ascii=False)
+    os.replace(tmp, out_json)
+    return res
