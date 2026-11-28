@@ -18,6 +18,18 @@ def has_gpu():
         return False
 
 
+def load_wav(path):
+    """بنقرا الصوت بنفسنا (16k، قناة واحدة) بدل ما faster-whisper يفتحه بمكتبة av،
+    لأن نسخ av الجديدة اتغيّرت وبتوقّعه (خطأ metadata_errors)."""
+    import wave
+    import numpy as np
+    with wave.open(path, 'rb') as w:
+        if w.getframerate() != 16000 or w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise RuntimeError('الصوت لازم يبقى 16000 وقناة واحدة (audio.wav من خطوة الصوت)')
+        data = w.readframes(w.getnframes())
+    return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def transcribe(wav, out_json, log=print, model_name='large-v3'):
     from faster_whisper import WhisperModel
     gpu = has_gpu()
@@ -27,8 +39,9 @@ def transcribe(wav, out_json, log=print, model_name='large-v3'):
     model = WhisperModel(model_name, device='cuda' if gpu else 'cpu',
                          compute_type='float16' if gpu else 'int8')
     t0 = time.time()
+    audio = load_wav(wav)
     segs, info = model.transcribe(
-        wav, language='ar', task='transcribe',
+        audio, language='ar', task='transcribe',
         beam_size=5, word_timestamps=True,
         vad_filter=True, vad_parameters={'min_silence_duration_ms': 500},
         condition_on_previous_text=False,
