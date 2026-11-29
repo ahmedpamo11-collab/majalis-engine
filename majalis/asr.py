@@ -7,7 +7,7 @@ import json
 import os
 import time
 
-ENGINE_A = 'faster-whisper:large-v3'
+ENGINE_A = 'faster-whisper:large-v3:batched'
 
 
 def has_gpu():
@@ -40,14 +40,24 @@ def transcribe(wav, out_json, log=print, model_name='large-v3'):
                          compute_type='float16' if gpu else 'int8')
     t0 = time.time()
     audio = load_wav(wav)
-    segs, info = model.transcribe(
-        audio, language='ar', task='transcribe',
-        beam_size=5, word_timestamps=True,
-        vad_filter=True, vad_parameters={'min_silence_duration_ms': 500},
-        condition_on_previous_text=False,
-        no_speech_threshold=0.6, compression_ratio_threshold=2.4,
-        temperature=[0.0, 0.2, 0.4],
-    )
+    log('   … الصوت %d دقيقة، والتفريغ بدأ (هيكتب سطر كل دقيقتين من الدرس)' % (len(audio) / 16000 // 60))
+    if gpu:
+        # على الكارت: بنفرّغ كذا حتة مع بعض (أسرع 3–4 مرات)، وكل حتة لوحدها فمفيش «تأليف» بيتنقل من حتة للتانية
+        from faster_whisper import BatchedInferencePipeline
+        segs, info = BatchedInferencePipeline(model=model).transcribe(
+            audio, language='ar', task='transcribe', batch_size=16,
+            beam_size=5, word_timestamps=True, vad_filter=True,
+            no_speech_threshold=0.6, compression_ratio_threshold=2.4,
+        )
+    else:
+        segs, info = model.transcribe(
+            audio, language='ar', task='transcribe',
+            beam_size=5, word_timestamps=True,
+            vad_filter=True, vad_parameters={'min_silence_duration_ms': 500},
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6, compression_ratio_threshold=2.4,
+            temperature=[0.0, 0.2, 0.4],
+        )
     words, lines = [], []
     last_print = 0
     for s in segs:
@@ -56,9 +66,9 @@ def transcribe(wav, out_json, log=print, model_name='large-v3'):
             t = w.word.strip()
             if t:
                 words.append({'w': t, 's': round(w.start, 2), 'e': round(w.end, 2), 'p': round(w.probability, 3)})
-        if s.end - last_print > 300:
+        if s.end - last_print > 120:
             last_print = s.end
-            log('   … %d دقيقة من %d' % (s.end // 60, info.duration // 60))
+            log('   … %d دقيقة من %d (بقالي %d دقيقة)' % (s.end // 60, info.duration // 60, (time.time() - t0) // 60))
     res = {'engine': ENGINE_A, 'model': model_name, 'gpu': gpu, 'duration': info.duration,
            'seconds': round(time.time() - t0, 1), 'words': words, 'lines': lines}
     tmp = out_json + '.tmp'
