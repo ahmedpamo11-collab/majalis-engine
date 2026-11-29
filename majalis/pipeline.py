@@ -184,21 +184,45 @@ def step_audio(ldir, card):
     return wav
 
 
+ENGINE = os.environ.get('MAJALIS_ENGINE', 'auto')   # auto | free | paid
+
+
 def step_asr(ldir, wav):
-    out = os.path.join(ldir, 'work', 'asr_A.json')
-    if _done(ldir, 'asr_A') and os.path.exists(out):
-        return read_json(out)
-    from . import asr
-    say('   … بفرّغ الكلام (ممكن ياخد من 5 لـ 15 دقيقة)')
-    res = asr.transcribe(wav, out, log=say)
-    _mark(ldir, 'asr_A', engine=res['engine'], seconds=res['seconds'], words=len(res['words']))
-    say('   ✓ التفريغ خلص في %d دقيقة (%d كلمة)' % (res['seconds'] // 60, len(res['words'])))
+    """التفريغ: المجاني (A) لو فيه كارت شاشة، والمدفوع (E) لو مفيش كارت وفيه مفتاح، أو لو أحمد اختار."""
+    from . import asr, asr_cloud
+    have = [(n, read_json(os.path.join(ldir, 'work', 'asr_%s.json' % n))) for n in ('A', 'E')
+            if _done(ldir, 'asr_' + n) and os.path.exists(os.path.join(ldir, 'work', 'asr_%s.json' % n))]
+    if ENGINE == 'paid':
+        want = 'E'
+    elif ENGINE == 'free':
+        want = 'A'
+    elif have:
+        return have[-1][1]                         # اتفرّغ قبل كده بأي محرك: نستخدمه
+    elif asr.has_gpu():
+        want = 'A'
+    elif asr_cloud.api_key():
+        say('   ⓘ مفيش كارت شاشة، فهفرّغ بـ ElevenLabs (المدفوع).')
+        want = 'E'
+    else:
+        raise RuntimeError('مفيش كارت شاشة في الجلسة دي، ومفيش مفتاح ElevenLabs. '
+                           'يا إما T4 GPU من Change runtime type، يا إما حط المفتاح في Secrets.')
+    for n, r in have:
+        if n == want:
+            return r
+    out = os.path.join(ldir, 'work', 'asr_%s.json' % want)
+    if want == 'A':
+        say('   … بفرّغ الكلام بالمجاني (ممكن ياخد من 5 لـ 15 دقيقة)')
+        res = asr.transcribe(wav, out, log=say)
+    else:
+        res = asr_cloud.transcribe(wav, out, log=say)
+    _mark(ldir, 'asr_' + want, engine=res['engine'], seconds=res['seconds'], words=len(res['words']))
+    say('   ✓ التفريغ خلص في %d دقيقة (%d كلمة، %s)' % (res['seconds'] // 60, len(res['words']), res['engine']))
     return res
 
 
 def step_match(ldir, card, asr_res):
     out = os.path.join(ldir, 'segments.json')
-    key = 'match-' + match.SETTINGS_VERSION
+    key = 'match-' + match.SETTINGS_VERSION + '-' + asr_res.get('engine', '?').replace(':', '_')
     if _done(ldir, key) and os.path.exists(out):
         return read_json(out)
     book = books.get(card['book'])
@@ -207,6 +231,7 @@ def step_match(ldir, card, asr_res):
     segs = segments.build(res['reads'], dur)
     data = {
         'lesson': card['id'], 'book': card['book'], 'engine': VERSION, 'settings': match.SETTINGS_VERSION,
+        'asr': asr_res.get('engine'),
         'durationSec': dur, 'segments': segs,
         'repeats': res['repeats'], 'citations': res['others'], 'near': res['near'],
         'stats': {'asrWords': res['asr_words'], 'candidates': res['candidates'],
@@ -222,7 +247,7 @@ def step_match(ldir, card, asr_res):
 
 def step_clips(ldir, card, data):
     cdir = os.path.join(ldir, 'review_clips')
-    key = 'clips-' + match.SETTINGS_VERSION
+    key = 'clips-' + match.SETTINGS_VERSION + '-' + (data.get('asr') or '?').replace(':', '_')
     if _done(ldir, key) and os.path.isdir(cdir):
         return
     os.makedirs(cdir, exist_ok=True)
@@ -233,6 +258,9 @@ def step_clips(ldir, card, data):
         jobs.append(('seg-%d-b' % s['id'], s['end'] - 7, 10))
     for k, n in enumerate(data['near'], 1):
         jobs.append(('near-%d' % k, n['t0'] - 3, min(14, n['t1'] - n['t0'] + 6)))
+    for f in os.listdir(cdir):                     # مقاطع قديمة من مطابقة قبل كده (حاجة بتتعمل تاني، مش أصول)
+        if f.endswith('.mp3'):
+            os.remove(os.path.join(cdir, f))
     for name, t, d in jobs:
         _ff(['ffmpeg', '-y', '-v', 'error', '-ss', '%.2f' % max(0, t), '-t', '%.2f' % d, '-i', wav,
              '-ac', '1', '-b:a', '48k', os.path.join(cdir, name + '.mp3')])
