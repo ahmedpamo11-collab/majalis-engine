@@ -23,10 +23,12 @@ BIG_JUMP = 400         # قفزة في الكتاب أكبر من كده كلم�
 MAX_BACK = 3000        # خط القراءة مش بيرجع لورا أكتر من كده (غير كده = حتة جديدة من بعيد)
 
 GREEN_WORDS = 8
+CARD_WORDS = 7
+CARD_WEIGHT = 20.0
 GREEN_WEIGHT = 18.0
 
 # أي تغيير في الأرقام اللي فوق بيغيّر الرقم ده، فالدروس بتتطابق تاني لوحدها
-SETTINGS_VERSION = 'm4-' + '-'.join(str(x) for x in (
+SETTINGS_VERSION = 'm5-' + '-'.join(str(x) for x in (
     MIN_WORDS, MIN_WEIGHT, MIN_RARE, RARE_IDF, MIN_DENSITY, TRI_MAX_HITS, JOIN_GAP, BIG_JUMP, MAX_BACK,
     GREEN_WORDS, GREEN_WEIGHT))
 
@@ -256,6 +258,12 @@ def analyse(words, book):
     if extra:
         cands = sorted(cands + extra, key=lambda c: c['a0'])
         track, good = reading_track(cands)
+    # حتة لوحدها بعيدة جداً في الكتاب عن اللي قبلها واللي بعدها (زي خطبة الحاجة في أول الدرس
+    # أو «السلام عليكم ورحمة الله وبركاته» في آخره) مش قراءة: تتشال من خط القراءة
+    track, far = _drop_outliers(track)
+    if far:
+        ids = set(id(c) for c in far)
+        good = [c for c in good if id(c) not in ids]
     # العبارة المحفوظة لوحدها ماتفتحش الكتاب، إلا لو الشيخ كمّل قراءة بعدها على طول
     weak = []
     for k, c in enumerate(track):
@@ -318,6 +326,26 @@ def analyse(words, book):
 
     others = [o for o in others if not overlaps(o)]
     others = _dedupe_time(others)
+    # «استشهاد» من نفس الحتة اللي بيتشرح فيها الدرس = إعادة، مش استشهاد
+    if reads:
+        lo, hi = min(r['b0'] for r in reads) - 150, max(r['b1'] for r in reads) + 150
+        def in_lesson(o):
+            return any(lo <= b <= hi for b in [o['b0']] + (o.get('alsoB') or []))
+        inside = [o for o in others if in_lesson(o)]
+        others = [o for o in others if not in_lesson(o)]
+        repeats += inside
+    # نفس الاستشهاد اتقال مرتين ورا بعض = واحد
+    merged = []
+    for o in sorted(others, key=lambda x: x['t0']):
+        if merged and merged[-1]['from'] == o['from'] and o['t0'] - merged[-1]['t1'] < 10:
+            merged[-1]['t1'] = max(merged[-1]['t1'], o['t1'])
+            continue
+        merged.append(o)
+    others = merged
+    # الكارت على الشاشة: قواعد أشد بكتير (قرار 60) — كلمات كتير، ومطابقة شبه كاملة،
+    # ومش عبارة محفوظة متكررة في كل حتة (زي خطبة الحاجة)
+    for o in others:
+        o['card'] = is_card(o)
 
     # حاجات قربت من الشرط ومعدّتهوش، وجنب خط القراءة: ممكن تكون قراءة فاتت
     near = [_describe(c, A, book, 'near') for c in weak]
@@ -333,6 +361,49 @@ def analyse(words, book):
             'asr_words': len(A), 'candidates': len(cands)}
 
 
+def is_card(o):
+    return bool(o['n'] >= CARD_WORDS and o['density'] >= 0.8 and o['weight'] >= CARD_WEIGHT
+                and len(o.get('alsoAt') or []) <= 2)
+
+
+def quran_citations(words, quran_book, busy):
+    """الآيات اللي الشيخ استشهد بيها وهو بيشرح (في دروس غير التفسير). busy = أوقات القراءة من الكتاب."""
+    A = asr_tokens(words)
+    out = []
+    for c in candidates(A, quran_book):
+        if not _accept(c):
+            continue
+        d = _describe(c, A, quran_book, 'quran')
+        if any(min(d['t1'], b1) - max(d['t0'], a0) > 0.3 * (d['t1'] - d['t0']) for a0, b1 in busy):
+            continue
+        d['alsoAt'] = []
+        d['card'] = is_card(d)
+        out.append(d)
+    return _dedupe_time(out)
+
+
+FAR = 2500             # حتة أبعد من كده عن جيرانها في خط القراءة = غريبة
+
+
+def _drop_outliers(track):
+    far = []
+    changed = True
+    while changed and len(track) >= 2:
+        changed = False
+        for k, c in enumerate(track):
+            prev = track[k - 1] if k > 0 else None
+            nxt = track[k + 1] if k + 1 < len(track) else None
+            d_prev = abs(c['b0'] - prev['b1']) if prev else None
+            d_next = abs(nxt['b0'] - c['b1']) if nxt else None
+            ds = [d for d in (d_prev, d_next) if d is not None]
+            if ds and min(ds) > FAR:
+                far.append(c)
+                track = track[:k] + track[k + 1:]
+                changed = True
+                break
+    return track, far
+
+
 def _dedupe_time(items):
     """لو أكتر من مكان في الكتاب طابق نفس الكلام، نسيب الأقوى."""
     items = sorted(items, key=lambda d: -d['weight'])
@@ -345,6 +416,7 @@ def _dedupe_time(items):
             for o in out:
                 if min(d['t1'], o['t1']) - max(d['t0'], o['t0']) > 0:
                     o.setdefault('alsoAt', []).append(d['from'])
+                    o.setdefault('alsoB', []).append(d['b0'])
                     break
     return sorted(out, key=lambda d: d['t0'])
 

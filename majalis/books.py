@@ -23,8 +23,9 @@ def _num(s):
 class Book:
     """شريط كلمات واحد للكتاب كله، بالترتيب."""
 
-    def __init__(self, key, title, paras):
+    def __init__(self, key, title, paras, search_map=None):
         self.key = key
+        self.search_map = search_map or {}
         self.title = title
         self.paras = paras            # [{id, kind, bab, babTitle, kitab, hadith, page, text}]
         self.tok = []                 # الكلمات الموحّدة
@@ -32,7 +33,10 @@ class Book:
         self.tok_span = []            # (بداية، نهاية) الكلمة في نص الفقرة الأصلي
         for pi, p in enumerate(paras):
             p['tok0'] = len(self.tok)
-            for w, span in tokens_with_spans(p['text']):
+            t = p['text']
+            for k_, v_ in self.search_map.items():
+                t = t.replace(k_, v_)          # نفس الطول، فأماكن الكلمات في النص الأصلي ما بتتغيرش
+            for w, span in tokens_with_spans(t):
                 self.tok.append(w)
                 self.tok_para.append(pi)
                 self.tok_span.append(span)
@@ -63,6 +67,8 @@ class Book:
     def where(self, tok_index):
         """وصف مكان الكلمة للبني آدم: الباب والحديث."""
         p = self.para_of(tok_index)
+        if p.get('kind') == 'ayah':
+            return '%s %d' % (p['surahName'], p['ayah'])
         if p.get('hadith'):
             return 'حديث %d' % p['hadith']
         return (p.get('babTitle') or p.get('kitabTitle') or self.title)[:60]
@@ -109,7 +115,28 @@ def riyad():
     return b
 
 
+AR_NUM = str.maketrans('0123456789', '٠١٢٣٤٥٦٧٨٩')
+
+
+def quran():
+    """القرآن آية آية (نفس نص تطبيق التفسير). الألف الخنجرية بتتحول ألف عشان البحث بس."""
+    if 'QUR' in _cache:
+        return _cache['QUR']
+    q = json.load(open(os.path.join(DATA, 'quran', 'quran.json'), encoding='utf-8'))
+    paras = []
+    for s in q:
+        for v in s['verses']:
+            paras.append({'id': len(paras), 'kind': 'ayah', 'surah': s['id'], 'surahName': s['name'],
+                          'ayah': v['id'], 'hadith': None, 'text': v['text'],
+                          'babTitle': '%s %d' % (s['name'], v['id'])})
+    b = Book('QUR', 'القرآن الكريم', paras, search_map={'\u0670': 'ا'})
+    _cache['QUR'] = b
+    return b
+
+
 def get(key):
     if key == 'RYS':
         return riyad()
+    if key == 'QUR':
+        return quran()
     raise KeyError('الكتاب ده لسه مش متجهّز: %s' % key)

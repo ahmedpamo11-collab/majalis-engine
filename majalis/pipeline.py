@@ -1,4 +1,6 @@
-"""خط الشغل: «الوارد» ← فولدر لكل درس ← صوت ← تفريغ ← مطابقة ← مقاطع للمراجعة.
+"""خط الشغل: «الوارد» ← فولدر لكل درس ← صوت ← تفريغ ← مطابقة ← مقاطع للمراجعة ← الإخراج.
+
+التفريغ: لو جنب الفيديو ملف ترجمة بنفس الاسم (RYS-012.srt من Subtitle Edit) بنعتمد عليه هو (قرار 62).
 
 كل خطوة بتكتب نتيجتها وجنبها علامة «خلصت». لو Colab فصل، بتشغّل تاني فبيكمّل من مكان ما وقف.
 ولا خطوة بتمسح أو تغيّر فيديو المونتير (source.*): بيتنقل من «الوارد» لفولدر الدرس وخلاص.
@@ -110,7 +112,12 @@ def receive():
         for f in sorted(files):
             if f.lower().endswith(VIDEO_EXT) and not f.startswith('.'):
                 found.append(os.path.join(dirpath, f))
-    if not found:
+    subs = {}
+    for dirpath, _, files in os.walk(p(INBOX)):
+        for f in files:
+            if f.lower().endswith('.srt') and not f.startswith('.'):
+                subs[os.path.splitext(f)[0]] = os.path.join(dirpath, f)
+    if not found and not subs:
         say('«00_inbox» فاضي. (المكان اللي بدوّر فيه: %s)' % p(INBOX))
         _hint_folders()
     got = []
@@ -135,14 +142,38 @@ def receive():
         os.makedirs(os.path.join(ldir, 'work'), exist_ok=True)
         dst = os.path.join(ldir, 'source' + os.path.splitext(f)[1].lower())
         shutil.move(src, dst)          # نقل بس، الفيديو نفسه ما بيتغيّرش
+        sub = subs.pop(os.path.splitext(f)[0], None)
+        if sub:
+            _put_srt(sub, ldir)
         write_json(os.path.join(ldir, 'lesson.json'), {
             'id': lid, 'book': book or 'RYS', 'bookGuessed': book is None,
             'sourceName': f, 'source': os.path.basename(dst), 'bytes': os.path.getsize(dst),
             'fingerprint': fp, 'received': now(), 'status': 'وصل', 'engine': VERSION,
         })
-        say('📥 %s ← %s' % (f, lid))
+        say('📥 %s ← %s%s' % (f, lid, ' (ومعاه ملف الترجمة)' if os.path.exists(os.path.join(ldir, 'source.srt')) else ''))
         got.append(lid)
+    # ملف ترجمة جه لوحده لدرس موجود قبل كده
+    for base, sub in subs.items():
+        lid = next((x for x in all_lessons()
+                    if os.path.splitext(read_json(p(LESSONS, x, 'lesson.json'), {}).get('sourceName', ''))[0] == base), None)
+        if lid:
+            _put_srt(sub, p(LESSONS, lid))
+            c = read_json(p(LESSONS, lid, 'lesson.json'), {})
+            if c.get('status') in ('اتراجع', 'اتخرج'):
+                c['status'] = 'محتاج مراجعة'
+                write_json(p(LESSONS, lid, 'lesson.json'), c)
+            say('📥 ملف الترجمة %s ← %s' % (os.path.basename(sub), lid))
+        elif not any(os.path.splitext(os.path.basename(v))[0] == base for v in found):
+            say('⚠️ ملف الترجمة %s مالوش فيديو بنفس الاسم، اتساب في «الوارد».' % os.path.basename(sub))
     return got
+
+
+def _put_srt(sub, ldir):
+    """ملف الترجمة بيتنقل لفولدر الدرس باسم source.srt. لو فيه واحد قديم، بيتحفظ باسم تاني (مفيش مسح)."""
+    dst = os.path.join(ldir, 'source.srt')
+    if os.path.exists(dst):
+        os.replace(dst, os.path.join(ldir, 'source.%s.srt' % datetime.datetime.now().strftime('%Y%m%d%H%M%S')))
+    shutil.move(sub, dst)
 
 
 # ───────────── خطوات الدرس ─────────────
@@ -189,6 +220,17 @@ ENGINE = os.environ.get('MAJALIS_ENGINE', 'auto')   # auto | free | paid
 
 def step_asr(ldir, wav):
     """التفريغ: المجاني (A) لو فيه كارت شاشة، والمدفوع (E) لو مفيش كارت وفيه مفتاح، أو لو أحمد اختار."""
+    sub = os.path.join(ldir, 'source.srt')
+    if os.path.exists(sub):
+        from . import srt
+        h = hashlib.sha1(open(sub, 'rb').read()).hexdigest()[:10]
+        words = srt.words(srt.read(sub))
+        if words:
+            if not _done(ldir, 'srt-' + h):
+                _mark(ldir, 'srt-' + h, words=len(words))
+                say('   ✓ التفريغ من ملف الترجمة (%d كلمة)' % len(words))
+            return {'engine': 'srt-' + h, 'words': words, 'duration': words[-1]['e']}
+        say('   ⚠️ ملف الترجمة فاضي أو مش مفهوم، فهفرّغ بالمحرك')
     from . import asr, asr_cloud
     have = [(n, read_json(os.path.join(ldir, 'work', 'asr_%s.json' % n))) for n in ('A', 'E')
             if _done(ldir, 'asr_' + n) and os.path.exists(os.path.join(ldir, 'work', 'asr_%s.json' % n))]
@@ -229,11 +271,13 @@ def step_match(ldir, card, asr_res):
     res = match.analyse(asr_res['words'], book)
     dur = card.get('durationSec') or asr_res.get('duration') or 0
     segs = segments.build(res['reads'], dur)
+    busy = [(r['t0'], r['t1']) for r in res['reads'] + res['repeats'] + res['others']]
+    quran = match.quran_citations(asr_res['words'], books.quran(), busy) if card['book'] != 'TAF' else []
     data = {
         'lesson': card['id'], 'book': card['book'], 'engine': VERSION, 'settings': match.SETTINGS_VERSION,
         'asr': asr_res.get('engine'),
         'durationSec': dur, 'segments': segs,
-        'repeats': res['repeats'], 'citations': res['others'], 'near': res['near'],
+        'repeats': res['repeats'], 'citations': res['others'], 'quran': quran, 'near': res['near'],
         'stats': {'asrWords': res['asr_words'], 'candidates': res['candidates'],
                   'segments': len(segs), 'red': sum(1 for s in segs if s['confidence'] == 'red')},
     }
@@ -324,3 +368,74 @@ def run(only=None):
         process(lid)
     rebuild_index()
     say('✓ خلص.')
+
+
+# ───────────── الإخراج ─────────────
+
+def _apply_decisions(ldir, data, book):
+    """قرارات المراجعة (لو موجودة): المقاطع اللي اتشالت تتشال، والحدود اللي اتعدلت تتعدل، واللي اتزوّد يتزوّد."""
+    dec = read_json(os.path.join(ldir, 'decisions.json'))
+    segs = [dict(s) for s in data['segments']]
+    if not dec or dec.get('settings') != data.get('settings'):
+        return segs, False
+    by = {d['id']: d for d in dec.get('segments', [])}
+    out = []
+    for s in segs:
+        d = by.get(s['id'])
+        if d and not d['keep']:
+            continue
+        if d:
+            s['start'], s['end'] = d['start'], d['end']
+        out.append(s)
+    for a in dec.get('added') or []:
+        out.append({'id': 1000 + a['k'], 'start': a['start'], 'end': a['end'], 'confidence': 'green',
+                    'parts': [{'words': [[a['start'], a['end'], a['b0']], [a['start'], a['end'], a['b1']]]}]})
+    return sorted(out, key=lambda s: s['start']), True
+
+
+def render(lid=None, video=True, preview_minutes=None):
+    """الفيديو النهائي + ملف Premiere + فصول يوتيوب، في فولدر out جوه الدرس. فيديو المونتير مايتلمسش."""
+    from .render import compose, plan as P, premiere, shots
+    setup()
+    if not lid:
+        ready = [x for x in all_lessons() if read_json(p(LESSONS, x, 'segments.json'))]
+        reviewed = [x for x in ready if read_json(p(LESSONS, x, 'lesson.json'), {}).get('status') == 'اتراجع']
+        lid = (reviewed or ready or [None])[-1]
+    if not lid:
+        say('مفيش درس جاهز للإخراج.')
+        return
+    ldir = p(LESSONS, lid)
+    card = read_json(os.path.join(ldir, 'lesson.json'), {})
+    data = read_json(os.path.join(ldir, 'segments.json'))
+    book = books.get(card['book'])
+    segs, reviewed = _apply_decisions(ldir, data, book)
+    say('— إخراج %s (%s)' % (lid, 'بعد المراجعة' if reviewed else 'من غير مراجعة'))
+    dur = data.get('durationSec') or card.get('durationSec') or 0
+    pl = P.build(book, {'others': data.get('citations'), 'quran': data.get('quran')}, segs, dur, lid)
+    odir = os.path.join(ldir, 'out')
+    gdir = os.path.join(odir, 'graphics')
+    first = book.paras[pl['book_scenes'][0]['views'][0]['para']] if pl['book_scenes'] else {}
+    meta = {'book': book.title, 'series': 'شرح ' + book.title, 'topic': first.get('kitabTitle', '')}
+    sh = shots.Shooter()
+    try:
+        n = compose.make_assets(book, pl, gdir, sh, meta)
+    finally:
+        sh.close()
+    say('   ✓ الصور (%d جديدة)' % n)
+    write_json(os.path.join(odir, 'plan.json'), pl)
+    with open(os.path.join(odir, 'chapters.txt'), 'w', encoding='utf-8') as f:
+        f.write(P.chapters_text(pl) + '\n')
+    premiere.write_xml(pl, gdir, os.path.join(odir, lid + '_premiere.xml'), card['source'], dur, lid)
+    say('   ✓ ملف Premiere وفصول يوتيوب')
+    if video:
+        src = os.path.join(ldir, card['source'])
+        t1 = preview_minutes * 60 if preview_minutes else None
+        name = lid + ('_preview.mp4' if preview_minutes else '_final.mp4')
+        say('   … بطلّع الفيديو (بياخد وقت قريب من طول الدرس)')
+        compose.render_video(src, pl, gdir, os.path.join(odir, name), 0, t1,
+                             progress=lambda t: say('     %d:%02d' % divmod(int(t), 60)))
+        card['status'] = 'اتخرج'
+        card['final'] = os.path.join('out', name)
+        write_json(os.path.join(ldir, 'lesson.json'), card)
+        say('   ✓ %s' % name)
+    return odir
